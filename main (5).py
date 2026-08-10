@@ -1,6 +1,10 @@
 import asyncio
 import os
 import logging
+import sqlite3
+import threading
+import time 
+import json
 from datetime import datetime
 from functools import wraps
 
@@ -27,6 +31,10 @@ SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
 
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 PORT           = int(os.getenv("PORT", "8080"))
+
+QUEUE_DB = os.getenv("QUEUE_DB", "leads_queue.db")
+MAX_ATTEMS = 5
+REATRY_DELAYS_SEK = [60, 300, 900, 1800, 3600]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -144,6 +152,75 @@ def send_email(subject: str, body: str) -> bool:
         log.error("Ошибка отправки email через SMTP: %s", e)
     return False
 
+def init_queue_db():
+    conn = sqlite3.connect(QUEUE_DB)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS leads_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payload TEXT NOT NULL,
+            attempts INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT,
+            next_attempt_at REAL,
+            last_error TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def enqueue_lead(data: dict):
+    conn = sqlite3.connect(QUEUE_DB)
+    conn.execute(
+        "INSERT INTO leads_queue (payload, attempts, status, created_at, next_attempt_at) "
+        "VALUES (?, 0, 'pending', ?, ?)",
+        (json.dumps(data, ensure_ascii=False), datetime.now().isoformat(), time.time())
+    )
+    conn.commit()
+    conn.close()
+    log.info("Заявка поставлена в очередь на повтор")
+
+
+def retry_worker():
+    while True:
+        time.sleep(30)
+        try:
+            conn = sqlite3.connect(QUEUE_DB)
+            rows = conn.execute(
+                "SELECT id, payload, attempts FROM leads_queue "
+                "WHERE status = 'pending' AND next_attempt_at <= ?",
+                (time.time(),)
+            ).fetchall()
+
+            for row_id, payload_json, attempts in rows:
+                data = json.loads(payload_json)
+                text = format_lead_message(data)
+                ok = asyncio.run(send_to_max(text))
+
+                if ok:
+                    conn.execute(
+                        "UPDATE leads_queue SET status='sent' WHERE id=?", (row_id,)
+                    )
+                    log.info("Заявка из очереди (id=%s) успешно отправлена", row_id)
+                else:
+                    attempts += 1
+                    if attempts >= MAX_ATTEMS:
+                        conn.execute(
+                            "UPDATE leads_queue SET status='failed', attempts=? WHERE id=?",
+                            (attempts, row_id)
+                        )
+                        log.error("Заявка id=%s не отправлена после %d попыток, помечена failed", row_id, attempts)
+                    else:
+                        delay = REATRY_DELAYS_SEK[min(attempts - 1, len(REATRY_DELAYS_SEK) - 1)]
+                        conn.execute(
+                            "UPDATE leads_queue SET attempts=?, next_attempt_at=? WHERE id=?",
+                            (attempts, time.time() + delay, row_id)
+                        )
+                        log.warning("Заявка id=%s не отправлена, попытка %d/%d, следующая через %ds",
+                                    row_id, attempts, MAX_ATTEMS, delay)
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            log.error("Ошибка в retry_worker: %s", e)
 
 @app.after_request
 def add_cors(response):
@@ -186,9 +263,12 @@ def receive_lead():
     subject = f"Новая заявка — {data.get('direction', 'сайт')} [{datetime.now().strftime('%d.%m %H:%M')}]"
 
     max_ok   = asyncio.run(send_to_max(text))
+    if not max_ok:
+        enqueue_lead(data)   # не удалось — уйдёт на повторные попытки в фоне
+
     email_ok = send_email(subject, text)
 
-    result = {"ok": True, "max_sent": max_ok, "email_sent": email_ok}
+    result = {"ok": True, "max_sent": max_ok, "queued_for_retry": not max_ok, "email_sent": email_ok}
     log.info("Результат: %s", result)
     return jsonify(result), 200
 
@@ -205,5 +285,7 @@ def server_error(e):
 
 
 if __name__ == "__main__":
+    init_queue_db()
+    threading.Thread(target=retry_worker, daemon=True).start()
     log.info("БОТ запускается на порту %d", PORT)
     app.run(host="0.0.0.0", port=PORT, debug=False)
